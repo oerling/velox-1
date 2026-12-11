@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "velox/exec/Aggregate.h"
 #include "velox/exec/FilterProject.h"
 #include "velox/exec/HashBuild.h"
 #include "velox/exec/HashProbe.h"
@@ -830,6 +831,23 @@ void CompileState::tryFilterProject(
   topScopes_.push_back(std::move(topScope_));
 }
 
+namespace {
+// True if every aggregate of 'node' has a Wave generator that supports the
+// step of 'node'. Otherwise the aggregation runs on CPU.
+bool isSupportedAggregation(const core::AggregationNode& node) {
+  const bool grouped = !node.groupingKeys().empty();
+  for (const auto& aggregate : node.aggregates()) {
+    const auto* generator =
+        aggregateRegistry().findGenerator(aggregate.call->name());
+    if (generator == nullptr ||
+        !generator->supports(node.step(), aggregate.rawInputTypes, grouped)) {
+      return false;
+    }
+  }
+  return true;
+}
+} // namespace
+
 bool CompileState::tryPlanOperator(
     exec::Operator* op,
     int32_t& nodeIndex,
@@ -926,15 +944,30 @@ bool CompileState::tryPlanOperator(
     expand->hits = step->hits;
     expand->indices = newOperand(INTEGER(), "join_rows");
     expand->indices->notNull = true;
-  } else if (name == "Aggregation") {
+  } else if (name == "Aggregation" || name == "PartialAggregation") {
     auto* node = dynamic_cast<const core::AggregationNode*>(
         driverFactory_.planNodes[nodeIndex].get());
     VELOX_CHECK_NOT_NULL(node);
+    if (!isSupportedAggregation(*node)) {
+      return false;
+    }
     addSegment(BoundaryType::kAggregation, node, nullptr);
     auto step = makeStep<AggregateProbe>();
     auto* state = newState(StateKind::kGroupBy, node->id(), "");
     auto aggregationStep = node->step();
     step->state = state;
+    step->isRawInput = exec::isRawInput(aggregationStep);
+    step->isPartialOutput = exec::isPartialOutput(aggregationStep);
+    if (step->isPartialOutput && !node->groupingKeys().empty()) {
+      // A partial group by is local to its WaveDriver, like the partial
+      // HashAggregation of a Velox Driver. It flushes to the next pipeline
+      // when full, without stopping other Drivers.
+      state->isDriverLocal = true;
+      step->maxPartialBytes =
+          static_cast<int64_t>(driver_.driverCtx()
+                                   ->queryConfig()
+                                   .maxPartialAggregationMemoryUsage());
+    }
     step->id = ++aggCounter_;
     step->rows = newOperand(BIGINT(), "rows");
     step->rows->notNull = true;
@@ -966,6 +999,8 @@ bool CompileState::tryPlanOperator(
       }
       auto* func = makeStep<AggregateUpdate>();
       func->step = aggregationStep;
+      func->isRawInput = step->isRawInput;
+      func->isPartialOutput = step->isPartialOutput;
       func->name = agg.call->name();
       func->accumulatorIdx = i;
       func->rows = step->rows;
@@ -988,6 +1023,7 @@ bool CompileState::tryPlanOperator(
       read->keys.push_back(
           fieldToOperand(*toSubfield(outputType->nameOf(i)), &topScope_));
     }
+    read->step = aggregationStep;
     read->funcs = std::move(allUpdates);
     for (auto i = 0; i < read->funcs.size(); ++i) {
       auto* func = const_cast<AggregateUpdate*>(read->funcs[i]);
@@ -1015,6 +1051,10 @@ bool CompileState::makeSegments(int32_t& operatorIndex) {
       startNodeId_ = operators[operatorIndex]->planNodeId();
     }
     ++nodeIndex;
+  }
+  if (segments_.empty()) {
+    // The first operator is not supported, e.g. a local exchange.
+    return false;
   }
   if (!segments_.back().outputType) {
     segments_.back().outputType = outputType;
@@ -2112,7 +2152,9 @@ void CompileState::markWraps(int32_t pipelineIdx) {
 RowTypePtr CompileState::makeOperators(
     int32_t& operatorIndex,
     std::vector<OperandId>& resultOrder) {
-  makeSegments(operatorIndex);
+  if (!makeSegments(operatorIndex)) {
+    return nullptr;
+  }
   auto outputType = segments_.back().outputType;
   for (auto i = 0; i < outputType->size(); ++i) {
     auto op = fieldToOperand(*toSubfield(outputType->nameOf(i)), &topScope_);
