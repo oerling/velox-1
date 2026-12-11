@@ -51,6 +51,17 @@ DEFINE_int32(
     wave_assumed_string_bytes,
     24,
     "Assumed number of bytes of a string for costing");
+DEFINE_int32(
+    wave_agg_split_min_accumulators,
+    8,
+    "Minimum number of accumulators of a group by for updating them in a "
+    "kernel after the group lookup, with accumulators on different thread "
+    "blocks");
+DEFINE_int32(
+    wave_accumulators_per_box,
+    1,
+    "Number of accumulators updated by one kernel box when the updates of a "
+    "group by are in their own kernel");
 
 namespace facebook::velox::wave {
 
@@ -109,6 +120,9 @@ void AggregateProbe::visitReferences(
 
 void AggregateUpdate::visitReferences(
     std::function<void(AbstractOperand*)> visitor) const {
+  if (isSeparate) {
+    visitor(rows);
+  }
   for (auto& arg : args) {
     visitor(arg);
   }
@@ -923,6 +937,7 @@ bool CompileState::tryPlanOperator(
     step->state = state;
     step->id = ++aggCounter_;
     step->rows = newOperand(BIGINT(), "rows");
+    step->rows->notNull = true;
     step->continueLabelN = ++nextContinueLabel_;
     std::vector<AbstractOperand*> aggResults;
     for (auto& key : node->groupingKeys()) {
@@ -954,6 +969,7 @@ bool CompileState::tryPlanOperator(
       func->name = agg.call->name();
       func->accumulatorIdx = i;
       func->rows = step->rows;
+      func->probe = step;
       func->signature = agg.rawInputTypes;
       func->generator = aggregateRegistry().getGenerator(*func);
       func->args = std::move(args);
@@ -974,8 +990,10 @@ bool CompileState::tryPlanOperator(
     }
     read->funcs = std::move(allUpdates);
     for (auto i = 0; i < read->funcs.size(); ++i) {
-      const_cast<AggregateUpdate*>(read->funcs[i])->result = fieldToOperand(
+      auto* func = const_cast<AggregateUpdate*>(read->funcs[i]);
+      func->result = fieldToOperand(
           *toSubfield(output->nameOf(i + read->keys.size())), &topScope_);
+      func->result->childOverrides = func->generator->allocates();
     }
     segments_.back().steps.push_back(read);
   } else {
@@ -1637,41 +1655,109 @@ void CompileState::recordCandidate(
   candidates_.push_back(std::move(candidate));
 }
 
+namespace {
+// True if the accumulators of 'probe' are updated in a kernel after the group
+// lookup. An accumulator that allocates can run out of space independently
+// of the hash table, so it is retried without redoing the lookup.
+bool hasSeparateUpdates(const AggregateProbe& probe) {
+  if (probe.keys.empty()) {
+    return false;
+  }
+  for (auto* update : probe.updates) {
+    if (update->generator->allocates()) {
+      return true;
+    }
+  }
+  return probe.updates.size() >= FLAGS_wave_agg_split_min_accumulators;
+}
+} // namespace
+
+void CompileState::placeUpdates(
+    PipelineCandidate& candidate,
+    const std::vector<const AggregateUpdate*>& updates) {
+  for (auto* update : updates) {
+    if (update->condition) {
+      placeExpr(candidate, update->condition, false);
+    }
+    for (auto& arg : update->args) {
+      placeExpr(candidate, arg, false);
+    }
+    candidate.currentBox->steps.push_back(const_cast<AggregateUpdate*>(update));
+  }
+}
+
+void CompileState::placeSeparateUpdates(
+    PipelineCandidate& candidate,
+    AggregateProbe& probe) {
+  candidate.flags(probe.rows).definedIn = CodePosition(
+      candidate.steps.size() - 1,
+      candidate.boxIdx,
+      candidate.currentBox->steps.size() - 1);
+  probe.rows->isStored = true;
+  std::vector<const AggregateUpdate*> atomic;
+  std::vector<const AggregateUpdate*> allocating;
+  for (auto* update : probe.updates) {
+    const_cast<AggregateUpdate*>(update)->isSeparate = true;
+    (update->generator->allocates() ? allocating : atomic).push_back(update);
+  }
+  // The updates that cannot run out of space go in one kernel, a few
+  // accumulators per kernel box.
+  if (!atomic.empty()) {
+    newKernel(candidate);
+    const auto perBox = std::max(1, FLAGS_wave_accumulators_per_box);
+    const auto numBoxes = bits::divRoundUp(atomic.size(), perBox);
+    auto& level = candidate.steps.back();
+    level.resize(numBoxes);
+    for (auto box = 0; box < numBoxes; ++box) {
+      candidate.boxIdx = box;
+      candidate.currentBox = &level[box];
+      const auto begin = atomic.begin() + box * perBox;
+      const auto end =
+          atomic.begin() + std::min<int32_t>((box + 1) * perBox, atomic.size());
+      recordReference(candidate, probe.rows);
+      placeUpdates(candidate, {begin, end});
+    }
+  }
+  // An update that allocates retries the lanes that ran out of space. The
+  // lanes have one status for all boxes of a kernel, so each such update is
+  // alone in its kernel.
+  for (auto* update : allocating) {
+    newKernel(candidate);
+    recordReference(candidate, probe.rows);
+    placeUpdates(candidate, {update});
+  }
+}
+
 void CompileState::placeAggregation(
     PipelineCandidate& candidate,
     Segment& segment) {
-  // Sets the inlined updates to be all updates. An alternative is to spread the
-  // updates into the next kernel with different accumulators done on different
-  // TBs.
   for (auto& step : segment.steps) {
-    if (step->kind() == StepKind::kAggregateProbe) {
-      auto& probe = step->as<AggregateProbe>();
-      probe.allUpdatesInlined = true;
-      for (auto& key : probe.keys) {
-        placeExpr(candidate, key, false);
-      }
-      candidate.currentBox->steps.push_back(&probe);
-      auto firstUpdateIdx = candidate.currentBox->steps.size();
-      for (auto& update : probe.updates) {
-        if (update->condition) {
-          placeExpr(candidate, update->condition, false);
-        }
-        for (auto& arg : update->args) {
-          placeExpr(candidate, arg, false);
-        }
-        candidate.currentBox->steps.push_back(
-            const_cast<AggregateUpdate*>(update));
-      }
-      // Move the kernel steps for updates into 'inlinedUpdates' of the probe.
-      probe.inlinedUpdates.insert(
-          probe.inlinedUpdates.end(),
-          candidate.currentBox->steps.begin() + firstUpdateIdx,
-          candidate.currentBox->steps.end());
-      candidate.currentBox->steps.resize(firstUpdateIdx);
+    if (step->kind() != StepKind::kAggregateProbe) {
+      continue;
+    }
+    auto& probe = step->as<AggregateProbe>();
+    for (auto& key : probe.keys) {
+      placeExpr(candidate, key, false);
+    }
+    candidate.currentBox->steps.push_back(&probe);
+    if (hasSeparateUpdates(probe)) {
+      probe.allUpdatesInlined = false;
+      placeSeparateUpdates(candidate, probe);
       break;
     }
+    probe.allUpdatesInlined = true;
+    auto firstUpdateIdx = candidate.currentBox->steps.size();
+    placeUpdates(candidate, probe.updates);
+    // Move the kernel steps for updates into 'inlinedUpdates' of the probe.
+    probe.inlinedUpdates.insert(
+        probe.inlinedUpdates.end(),
+        candidate.currentBox->steps.begin() + firstUpdateIdx,
+        candidate.currentBox->steps.end());
+    candidate.currentBox->steps.resize(firstUpdateIdx);
+    break;
   }
 }
+
 bool CompileState::hasSink(int32_t idx) {
   for (auto i = idx; i < segments_.size(); ++i) {
     auto bound = segments_[i].boundary;

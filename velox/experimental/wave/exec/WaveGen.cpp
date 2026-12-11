@@ -1575,6 +1575,27 @@ std::string AggregateProbe::toString() const {
 }
 
 void AggregateUpdate::generateMain(CompileState& state, int32_t /*syncLabel*/) {
+  if (isSeparate) {
+    makeSeparateUpdate(state, *this);
+  }
+}
+
+void AggregateUpdate::visitStates(
+    std::function<void(AbstractState*)> visitor) const {
+  if (isSeparate) {
+    visitor(probe->state);
+  }
+}
+
+std::unique_ptr<AbstractInstruction> AggregateUpdate::addInstruction(
+    CompileState& state) {
+  if (!isSeparate || !generator->allocates()) {
+    return nullptr;
+  }
+  auto instruction = std::make_unique<AbstractAccumulatorSpace>(
+      state.nextSerial(), probe->state, state.nextContinueLabel());
+  spaceInstruction = instruction.get();
+  return instruction;
 }
 
 void ReadAggregation::generateMain(CompileState& state, int32_t syncLabel) {
@@ -1923,6 +1944,13 @@ std::string CompileState::varlenPreContinueCode(const KernelBox& box) {
   // to retry.
   std::string retry;
   for (auto* step : box.steps) {
+    if (step->kind() == StepKind::kAggregateUpdate &&
+        step->as<AggregateUpdate>().spaceInstruction) {
+      // An allocating accumulator is the only one in its level, so a lane
+      // to retry is one that it turned off.
+      retry = "true";
+      break;
+    }
     if (step->kind() != StepKind::kOperand) {
       continue;
     }
