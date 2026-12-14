@@ -39,7 +39,8 @@ struct ParquetDeviceChunk {
   /// 'source', then 'appended' at appendedOffset(). The offsets in the nodes
   /// of 'stream' are relative to the start of 'source'.
   std::string_view source;
-  /// The decompressed bodies of compressed pages at 8 byte aligned offsets.
+  /// The decompressed bodies of compressed pages at 8 byte aligned offsets,
+  /// or all the bytes of a stream made from levels, which has no 'source'.
   std::string appended;
 
   int64_t appendedOffset() const {
@@ -53,6 +54,10 @@ struct ParquetDeviceChunk {
         : appendedOffset() + static_cast<int64_t>(appended.size());
   }
 
+  /// Returns the bytes [begin, end) of the stream, which are all in 'source'
+  /// or all in 'appended'.
+  std::string_view bytesAt(int64_t begin, int64_t end) const;
+
   /// Copies the size() bytes of the stream to 'out'.
   void copyTo(char* out) const;
 
@@ -60,6 +65,23 @@ struct ParquetDeviceChunk {
   /// dictionary page with kRleBp indices, in a Nullable over the kRleBp def
   /// levels if the column is optional.
   std::shared_ptr<const NimbleStream> stream;
+
+  /// Where the levels of a data page are in 'bytes'.
+  struct PageLevels {
+    int64_t repetitionOffset;
+    int64_t repetitionEnd;
+    int64_t definitionOffset;
+    int64_t definitionEnd;
+    int32_t numEntries;
+    /// True for data pages v1: the offsets are the start and the ends the end
+    /// of the page body, which has the repetition levels, then the definition
+    /// levels, each after its u32 byte length.
+    bool lengthPrefix;
+  };
+
+  /// The levels of each data page, empty if the leaf has no definition
+  /// levels.
+  std::vector<PageLevels> levels;
 };
 
 /// Returns true if the values of leaf 'column' of 'schema' can be decoded on
@@ -68,13 +90,39 @@ bool isDeviceLeaf(const ParquetSchema& schema, int32_t column);
 
 /// Makes the ParquetDeviceChunk of 'data', the column chunk of leaf 'column'
 /// with 'numEntries' values. Compressed pages are decompressed with codec
-/// 'codec' and memory from 'pool'. Throws for page encodings without a device
-/// implementation.
+/// 'codec' and memory from 'pool'. If 'readValues' is false, only the levels
+/// are laid out, for the structs, arrays and maps above, and the stream has
+/// no chunks. Throws for page encodings without a device implementation.
 ParquetDeviceChunk makeDeviceChunk(
     const ParquetColumn& column,
     std::string_view data,
     int64_t numEntries,
     common::CompressionKind codec,
+    bool readValues,
     memory::MemoryPool& pool);
+
+/// Makes the nulls of struct 'structColumn' from the definition levels of
+/// 'leaf', a leaf below it, whose ParquetDeviceChunk is 'leafChunk'. The
+/// bytes are the levels of each page of the leaf, with the repetition levels
+/// if the leaf is below an array or map that the struct is not. The stream
+/// has a row per row of the row group, of which there are 'numRows', or per
+/// element of the array or map above, numbered as LevelRules says. See
+/// NimbleStream::topRows. Returns no stream if the leaf has no levels.
+ParquetDeviceChunk makeDeviceStructNulls(
+    const ParquetColumn& structColumn,
+    const ParquetColumn& leaf,
+    const ParquetDeviceChunk& leafChunk,
+    int32_t numRows);
+
+/// Makes the lengths of array or map 'arrayColumn' from the levels of 'leaf',
+/// a leaf below it, whose ParquetDeviceChunk is 'leafChunk'. 'numRows' is the
+/// number of rows of the row group. The bytes are the levels of each page of
+/// the leaf. The rows and elements are numbered as LevelRules says. See
+/// NimbleStream::levelLengths.
+ParquetDeviceChunk makeDeviceLengths(
+    const ParquetColumn& arrayColumn,
+    const ParquetColumn& leaf,
+    const ParquetDeviceChunk& leafChunk,
+    int32_t numRows);
 
 } // namespace facebook::velox::wave

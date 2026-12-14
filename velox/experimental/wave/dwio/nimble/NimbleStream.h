@@ -93,6 +93,16 @@ struct NimbleStream {
   int32_t numRows{0};
   /// True if a chunk is Nullable.
   bool hasNulls{false};
+  /// True if the stream has a row per row of the stripe even below nullable
+  /// structs, and its nulls include the nulls of the enclosing structs, as
+  /// the definition levels of a Parquet leaf give them. The rows of the
+  /// column are then not mapped through the nulls of the structs.
+  bool topRows{false};
+  /// True for the lengths of a Parquet array or map, whose chunks are
+  /// kLevelLengths nodes over the levels of a leaf. The elements of a row are
+  /// the entries of the leaf, so the lengths have the ends of the rows like
+  /// an array with offsets. See prepareLevelLengths().
+  bool levelLengths{false};
 };
 
 } // namespace facebook::velox::wave
