@@ -1,0 +1,674 @@
+/*
+ * Copyright (c) Facebook, Inc. and its affiliates.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "velox/experimental/wave/dwio/parquet/ParquetPageStream.h"
+
+#include <fmt/format.h>
+#include <folly/Varint.h>
+#include <folly/lang/Bits.h>
+#include <bit>
+#include <limits>
+
+#include "velox/common/base/BitUtil.h"
+#include "velox/dwio/nimble/common/Types.h"
+#include "velox/dwio/parquet/reader/PageReader.h"
+#include "velox/dwio/parquet/thrift/ParquetThrift.h"
+
+namespace facebook::velox::wave {
+
+using nimble::DataType;
+using nimble::EncodingType;
+
+namespace thrift = parquet::thrift;
+
+namespace {
+
+// Bytes of a PLAIN value of a fixed-width type, 0 if the type has no device
+// decoding.
+int32_t fixedWidth(const parquet::ParquetTypeWithId& type) {
+  if (!type.parquetType_.has_value()) {
+    return 0;
+  }
+  const auto physical = *type.parquetType_;
+  if (type.type()->isDecimal()) {
+    // Decimals stored as integers or as FIXED_LEN_BYTE_ARRAY. The values are
+    // sign extended to the 64 or 128 bits of the result.
+    const int32_t resultWidth =
+        type.type()->kind() == TypeKind::BIGINT ? 8 : 16;
+    if (physical == thrift::Type::FIXED_LEN_BYTE_ARRAY) {
+      return type.typeLength_ > 0 && type.typeLength_ <= resultWidth
+          ? type.typeLength_
+          : 0;
+    }
+    if (resultWidth != 8) {
+      return 0;
+    }
+    return physical == thrift::Type::INT32 ? 4
+        : physical == thrift::Type::INT64  ? 8
+                                           : 0;
+  }
+  switch (type.type()->kind()) { // NOLINT(clang-diagnostic-switch-enum)
+    case TypeKind::BOOLEAN:
+      // A bit per value. The result has a byte per row.
+      return physical == thrift::Type::BOOLEAN ? 1 : 0;
+    case TypeKind::TINYINT:
+    case TypeKind::SMALLINT:
+    case TypeKind::INTEGER:
+      return physical == thrift::Type::INT32 ? 4 : 0;
+    case TypeKind::BIGINT:
+      return physical == thrift::Type::INT64 ? 8 : 0;
+    case TypeKind::REAL:
+      return physical == thrift::Type::FLOAT ? 4 : 0;
+    case TypeKind::DOUBLE:
+      return physical == thrift::Type::DOUBLE ? 8 : 0;
+    case TypeKind::TIMESTAMP:
+      return physical == thrift::Type::INT64 ? 8
+          : physical == thrift::Type::INT96  ? 12
+                                             : 0;
+    default:
+      return 0;
+  }
+}
+
+// Returns the units per second of the INT64 values of TIMESTAMP 'type', 0 if
+// it is not an INT64 TIMESTAMP.
+int64_t timestampUnitsPerSecond(const parquet::ParquetTypeWithId& type) {
+  if (type.type()->kind() != TypeKind::TIMESTAMP ||
+      *type.parquetType_ != thrift::Type::INT64) {
+    return 0;
+  }
+  if (type.logicalType_.has_value() &&
+      type.logicalType_->TIMESTAMP_ref().has_value()) {
+    const auto& unit = *type.logicalType_->TIMESTAMP_ref()->unit();
+    if (unit.MILLIS_ref().has_value()) {
+      return 1'000;
+    }
+    if (unit.NANOS_ref().has_value()) {
+      return 1'000'000'000;
+    }
+    return 1'000'000;
+  }
+  if (type.convertedType_ == thrift::ConvertedType::TIMESTAMP_MILLIS) {
+    return 1'000;
+  }
+  return 1'000'000;
+}
+
+// The Nimble data type of the values of 'type', which fixedWidth() accepts.
+DataType valueDataType(const parquet::ParquetTypeWithId& type) {
+  switch (type.type()->kind()) { // NOLINT(clang-diagnostic-switch-enum)
+    case TypeKind::BOOLEAN:
+      return DataType::Bool;
+    case TypeKind::REAL:
+      return DataType::Float;
+    case TypeKind::DOUBLE:
+      return DataType::Double;
+    case TypeKind::BIGINT:
+      // A short decimal may be INT32.
+      return *type.parquetType_ == thrift::Type::INT32 ? DataType::Int32
+                                                       : DataType::Int64;
+    case TypeKind::VARCHAR:
+    case TypeKind::VARBINARY:
+      return DataType::String;
+    case TypeKind::TIMESTAMP:
+    case TypeKind::HUGEINT:
+      return DataType::Int64;
+    default:
+      return DataType::Int32;
+  }
+}
+
+// Returns true if the values of 'type' are BYTE_ARRAY strings that are read
+// as StringViews.
+bool isString(const parquet::ParquetTypeWithId& type) {
+  return type.parquetType_.has_value() &&
+      *type.parquetType_ == thrift::Type::BYTE_ARRAY &&
+      (type.type()->kind() == TypeKind::VARCHAR ||
+       type.type()->kind() == TypeKind::VARBINARY);
+}
+
+bool isDictionaryEncoding(thrift::Encoding encoding) {
+  return encoding == thrift::Encoding::RLE_DICTIONARY ||
+      encoding == thrift::Encoding::PLAIN_DICTIONARY;
+}
+
+// Returns the bit width of levels up to 'maxLevel'.
+uint8_t levelBitWidth(int32_t maxLevel) {
+  return static_cast<uint8_t>(std::bit_width(static_cast<uint32_t>(maxLevel)));
+}
+
+bool isFixedLenByteArray(const parquet::ParquetTypeWithId& type) {
+  return *type.parquetType_ == thrift::Type::FIXED_LEN_BYTE_ARRAY;
+}
+
+// Returns the accessor of PLAIN values of 'dataType' of 'width' bytes.
+std::string valueAccessor(
+    const parquet::ParquetTypeWithId& type,
+    DataType dataType,
+    int32_t width) {
+  if (dataType == DataType::Bool) {
+    return "NBoolTrivial";
+  }
+  if (isFixedLenByteArray(type)) {
+    return "NFlba";
+  }
+  if (type.type()->kind() == TypeKind::BIGINT && width == 4) {
+    // Sign extends the INT32 values of a short decimal.
+    return "NFbw<int32_t>";
+  }
+  if (width == 12) {
+    return "NInt96";
+  }
+  if (dataType == DataType::String) {
+    return "NPlainByteArray";
+  }
+  return width == 8 ? "NFbw<uint64_t>" : "NFbw<uint32_t>";
+}
+
+// Lays out the pages of a column chunk and makes their encoding trees.
+class DeviceChunkBuilder {
+ public:
+  DeviceChunkBuilder(
+      const ParquetColumn& column,
+      std::string_view data,
+      int64_t numEntries,
+      common::CompressionKind codec,
+      memory::MemoryPool& pool)
+      : column_(column),
+        data_(data),
+        numEntries_(numEntries),
+        codec_(codec),
+        pool_(pool),
+        maxDefine_(static_cast<int32_t>(column.type->maxDefine_)),
+        width_(fixedWidth(*column.type)),
+        dataType_(valueDataType(*column.type)),
+        valueAccessor_(valueAccessor(*column.type, dataType_, width_)),
+        timestampUnitsPerSecond_(timestampUnitsPerSecond(*column.type)) {
+    VELOX_CHECK(width_ > 0 || dataType_ == DataType::String);
+    result_.source = data;
+  }
+
+  ParquetDeviceChunk build() {
+    int64_t offset = 0;
+    while (offset < data_.size() && numPageEntries_ < numEntries_) {
+      thrift::PageHeader header;
+      offset += static_cast<int64_t>(
+          thrift::deserialize(&header, data_.substr(offset)));
+      const auto compressedSize = *header.compressed_page_size();
+      VELOX_CHECK_GE(compressedSize, 0);
+      VELOX_CHECK_LE(
+          offset + compressedSize, data_.size(), "Truncated Parquet page");
+      switch (*header.type()) {
+        case thrift::PageType::DICTIONARY_PAGE:
+          addDictionaryPage(header, offset);
+          break;
+        case thrift::PageType::DATA_PAGE:
+        case thrift::PageType::DATA_PAGE_V2:
+          addDataPage(header, offset);
+          break;
+        default:
+          // Index pages carry no data.
+          break;
+      }
+      offset += compressedSize;
+    }
+    VELOX_CHECK_EQ(
+        numPageEntries_,
+        numEntries_,
+        "Parquet column chunk has fewer entries than its metadata: {}",
+        column_.type->name_);
+    stream_.streamSize = static_cast<int64_t>(data_.size());
+    if (!result_.appended.empty()) {
+      // Bit unpacking may read a few bytes past the end.
+      result_.appended.resize(result_.appended.size() + 8, 0);
+    }
+    result_.stream = std::make_shared<NimbleStream>(std::move(stream_));
+    return std::move(result_);
+  }
+
+ private:
+  // Returns the offset in the result bytes of the 'uncompressedSize' bytes of
+  // the page body at 'bodyOffset' with 'compressedSize' bytes: the body
+  // itself if 'compressed' is false, else its decompressed copy.
+  int64_t bodyBytes(
+      int64_t bodyOffset,
+      int32_t compressedSize,
+      int32_t uncompressedSize,
+      bool compressed) {
+    if (!compressed || codec_ == common::CompressionKind_NONE) {
+      return bodyOffset;
+    }
+    VELOX_CHECK_GE(uncompressedSize, 0);
+    auto& appended = result_.appended;
+    const auto start = static_cast<int64_t>(bits::roundUp(appended.size(), 8));
+    // Bit unpacking may read a few bytes past the end.
+    appended.resize(start + uncompressedSize + 8, 0);
+    parquet::decompressPage(
+        codec_,
+        data_.data() + bodyOffset,
+        static_cast<uint32_t>(compressedSize),
+        appended.data() + start,
+        static_cast<uint32_t>(uncompressedSize),
+        pool_,
+        [&]() {
+          return fmt::format("Wave Parquet column {}", column_.type->name_);
+        });
+    return result_.appendedOffset() + start;
+  }
+
+  int32_t addNode(const EncodingNode& node, std::string accessor) {
+    stream_.nodes.push_back(node);
+    stream_.nodeAccessors.push_back(std::move(accessor));
+    return static_cast<int32_t>(stream_.nodes.size() - 1);
+  }
+
+  static EncodingNode makeNode(
+      uint8_t encoding,
+      DataType dataType,
+      int64_t dataOffset,
+      int32_t numRows) {
+    EncodingNode node{};
+    node.encoding = encoding;
+    node.dataType = static_cast<uint8_t>(dataType);
+    node.dataOffset = dataOffset;
+    node.numRows = numRows;
+    node.children[0] = -1;
+    node.children[1] = -1;
+    node.aux = -1;
+    return node;
+  }
+
+  void checkValueEncoding(thrift::Encoding encoding) const {
+    if (encoding != thrift::Encoding::PLAIN &&
+        !isDictionaryEncoding(encoding) && !isRleBooleans(encoding) &&
+        !isDeltaInts(encoding) && !isDeltaStrings(encoding) &&
+        !isByteStreamSplit(encoding)) {
+      VELOX_NYI(
+          "Parquet encoding not supported in the Wave Parquet reader: {} {}",
+          column_.type->name_,
+          static_cast<int32_t>(encoding));
+    }
+  }
+
+  // True for RLE / bit-packed hybrid BOOLEAN values, which the writer may use
+  // for data pages v2.
+  bool isRleBooleans(thrift::Encoding encoding) const {
+    return encoding == thrift::Encoding::RLE && dataType_ == DataType::Bool;
+  }
+
+  // True for DELTA_BINARY_PACKED integers.
+  bool isDeltaInts(thrift::Encoding encoding) const {
+    return encoding == thrift::Encoding::DELTA_BINARY_PACKED &&
+        (dataType_ == DataType::Int32 || dataType_ == DataType::Int64) &&
+        !isFixedLenByteArray(*column_.type);
+  }
+
+  // True for DELTA_LENGTH_BYTE_ARRAY strings.
+  bool isDeltaStrings(thrift::Encoding encoding) const {
+    return encoding == thrift::Encoding::DELTA_LENGTH_BYTE_ARRAY &&
+        dataType_ == DataType::String;
+  }
+
+  // True for BYTE_STREAM_SPLIT values of 4 or 8 bytes.
+  bool isByteStreamSplit(thrift::Encoding encoding) const {
+    return encoding == thrift::Encoding::BYTE_STREAM_SPLIT &&
+        !isFixedLenByteArray(*column_.type) &&
+        (width_ == 8 ||
+         (width_ == 4 && column_.type->type()->kind() != TypeKind::BIGINT));
+  }
+
+  // Returns the bit width of PLAIN values.
+  int32_t plainBitWidth() const {
+    return dataType_ == DataType::Bool ? 1 : width_ * 8;
+  }
+
+  // Adds the node of PLAIN values at ['offset', 'end') with at most
+  // 'numValues' values. Strings get a prepare op in 'stage' that finds where
+  // each value starts.
+  int32_t addPlainValues(
+      int64_t offset,
+      int64_t end,
+      int32_t numValues,
+      int32_t stage) {
+    if (dataType_ == DataType::String) {
+      auto node = makeNode(
+          ParquetEncoding::kPlainByteArray, dataType_, offset, numValues);
+      node.extra = static_cast<int32_t>(end);
+      const auto nodeIdx = addNode(node, valueAccessor_);
+      stream_.pagePrepareNodes.emplace_back(nodeIdx, stage);
+      return nodeIdx;
+    }
+    auto node = makeNode(
+        static_cast<uint8_t>(EncodingType::Trivial),
+        dataType_,
+        offset,
+        numValues);
+    node.bitWidth = static_cast<uint8_t>(plainBitWidth());
+    return addNode(node, valueAccessor_);
+  }
+
+  void addDictionaryPage(const thrift::PageHeader& header, int64_t bodyOffset) {
+    VELOX_CHECK(
+        header.dictionary_page_header().has_value(),
+        "Missing Parquet dictionary page header");
+    const auto& dictionaryHeader = *header.dictionary_page_header();
+    checkValueEncoding(*dictionaryHeader.encoding());
+    const auto offset = bodyBytes(
+        bodyOffset,
+        *header.compressed_page_size(),
+        *header.uncompressed_page_size(),
+        true);
+    const auto numValues = *dictionaryHeader.num_values();
+    alphabet_ = addPlainValues(
+        offset, offset + *header.uncompressed_page_size(), numValues, 0);
+  }
+
+  void validateDeltaPage(
+      int64_t offset,
+      int64_t end,
+      int64_t sourcePageEnd,
+      bool afterLevels) const {
+    std::string_view bytes = data_;
+    if (offset >= result_.appendedOffset()) {
+      bytes = result_.appended;
+      offset -= result_.appendedOffset();
+      end -= result_.appendedOffset();
+    } else {
+      VELOX_USER_CHECK_LE(end, sourcePageEnd, "Truncated Parquet delta page");
+    }
+    VELOX_USER_CHECK_GE(offset, 0, "Invalid Parquet delta page offset");
+    VELOX_USER_CHECK_GE(end, offset, "Invalid Parquet delta page size");
+    VELOX_USER_CHECK_LE(
+        end,
+        static_cast<int64_t>(bytes.size()),
+        "Truncated Parquet delta page");
+    folly::StringPiece header(bytes.data() + offset, end - offset);
+    if (afterLevels) {
+      constexpr auto kLengthSize = sizeof(uint32_t);
+      VELOX_USER_CHECK_GE(
+          header.size(), kLengthSize, "Truncated Parquet definition levels");
+      const auto length =
+          folly::Endian::little(folly::loadUnaligned<uint32_t>(header.data()));
+      header.advance(kLengthSize);
+      VELOX_USER_CHECK_LE(
+          length, header.size(), "Truncated Parquet definition levels");
+      header.advance(length);
+    }
+
+    const auto blockSize = folly::tryDecodeVarint(header);
+    const auto numMiniblocks = folly::tryDecodeVarint(header);
+    VELOX_USER_CHECK(
+        blockSize.hasValue() && numMiniblocks.hasValue(),
+        "Invalid Parquet delta block header");
+    VELOX_USER_CHECK_GT(*blockSize, 0, "Invalid Parquet delta block size");
+    VELOX_USER_CHECK_LE(
+        *blockSize,
+        std::numeric_limits<int32_t>::max(),
+        "Parquet delta block size exceeds the GPU decoder limit");
+    VELOX_USER_CHECK_GT(
+        *numMiniblocks, 0, "Invalid Parquet delta miniblock count");
+    // The GPU decoder stores at most 64 miniblock widths and offsets per block.
+    constexpr uint64_t kMaxMiniblocks = 64;
+    VELOX_USER_CHECK_LE(
+        *numMiniblocks,
+        kMaxMiniblocks,
+        "Parquet delta miniblock count exceeds the GPU decoder limit");
+    VELOX_USER_CHECK_EQ(
+        *blockSize % *numMiniblocks,
+        0,
+        "Parquet delta block size must be divisible by its miniblock count");
+  }
+
+  void addDataPage(const thrift::PageHeader& header, int64_t bodyOffset) {
+    const bool isV1 = *header.type() == thrift::PageType::DATA_PAGE;
+    int32_t numEntries;
+    thrift::Encoding encoding;
+    // Where the def levels start and end, and where the values start. For a
+    // v1 page with levels, the device finds where the values start.
+    int64_t levelsOffset = 0;
+    int64_t levelsEnd = 0;
+    int64_t valuesOffset;
+    int64_t pageEnd;
+    bool hasNulls = maxDefine_ > 0;
+    if (isV1) {
+      VELOX_CHECK(
+          header.data_page_header().has_value(),
+          "Missing Parquet data page header");
+      const auto& dataHeader = *header.data_page_header();
+      numEntries = *dataHeader.num_values();
+      encoding = *dataHeader.encoding();
+      if (maxDefine_ > 0 &&
+          *dataHeader.definition_level_encoding() != thrift::Encoding::RLE) {
+        VELOX_NYI(
+            "Parquet level encoding not supported in the Wave Parquet reader: {}",
+            static_cast<int32_t>(*dataHeader.definition_level_encoding()));
+      }
+      const auto body = bodyBytes(
+          bodyOffset,
+          *header.compressed_page_size(),
+          *header.uncompressed_page_size(),
+          true);
+      pageEnd = body + *header.uncompressed_page_size();
+      levelsOffset = body;
+      levelsEnd = pageEnd;
+      valuesOffset = body;
+    } else {
+      VELOX_CHECK(
+          header.data_page_header_v2().has_value(),
+          "Missing Parquet V2 data page header");
+      const auto& dataHeader = *header.data_page_header_v2();
+      numEntries = *dataHeader.num_values();
+      encoding = *dataHeader.encoding();
+      const auto repetitionSize = *dataHeader.repetition_levels_byte_length();
+      const auto definitionSize = *dataHeader.definition_levels_byte_length();
+      VELOX_CHECK_LE(
+          repetitionSize + definitionSize,
+          *header.compressed_page_size(),
+          "Truncated Parquet levels");
+      levelsOffset = bodyOffset + repetitionSize;
+      levelsEnd = levelsOffset + definitionSize;
+      const auto valuesSize =
+          *header.uncompressed_page_size() - repetitionSize - definitionSize;
+      valuesOffset = bodyBytes(
+          levelsEnd,
+          *header.compressed_page_size() - repetitionSize - definitionSize,
+          valuesSize,
+          dataHeader.is_compressed().value_or(true));
+      pageEnd = valuesOffset + valuesSize;
+      hasNulls = maxDefine_ > 0 && *dataHeader.num_nulls() > 0;
+    }
+    numPageEntries_ += numEntries;
+    checkValueEncoding(encoding);
+
+    // In a page v1, the definition levels come before the values. The prepare
+    // op of the levels finds where the values start, so the values are
+    // prepared in the next stage.
+    const bool afterLevels = isV1 && maxDefine_ > 0;
+    const int32_t valuesStage = afterLevels ? 1 : 0;
+
+    // The node that holds the first value of the page: the values of a PLAIN
+    // page, the indices of a dictionary page.
+    int32_t valuesNode;
+    int32_t root;
+    std::string accessor;
+    if (isDictionaryEncoding(encoding)) {
+      VELOX_CHECK_GE(
+          alphabet_, 0, "Parquet dictionary page missing before data page");
+      auto indices = makeNode(
+          ParquetEncoding::kRleBp, DataType::Uint32, valuesOffset, numEntries);
+      indices.flags = RleBpFlags::kBitWidthByte;
+      indices.extra = static_cast<int32_t>(pageEnd);
+      valuesNode = addNode(indices, "NRleBp<uint32_t>");
+      auto dictionary = makeNode(
+          static_cast<uint8_t>(EncodingType::Dictionary),
+          dataType_,
+          0,
+          numEntries);
+      dictionary.children[0] = alphabet_;
+      dictionary.children[1] = valuesNode;
+      accessor = fmt::format("NDict<NRleBp<uint32_t>, {}>", valueAccessor_);
+      root = addNode(dictionary, accessor);
+    } else if (isDeltaInts(encoding) || isDeltaStrings(encoding)) {
+      validateDeltaPage(
+          valuesOffset,
+          pageEnd,
+          bodyOffset + *header.compressed_page_size(),
+          afterLevels);
+      const bool strings = isDeltaStrings(encoding);
+      auto values = makeNode(
+          strings ? ParquetEncoding::kDeltaLengthByteArray
+                  : ParquetEncoding::kDeltaBinaryPacked,
+          dataType_,
+          valuesOffset,
+          numEntries);
+      values.extra = static_cast<int32_t>(pageEnd);
+      values.bitWidth = static_cast<uint8_t>(width_ * 8);
+      accessor = strings ? "NOffsetStrings" : "NDelta";
+      valuesNode = addNode(values, accessor);
+      stream_.pagePrepareNodes.emplace_back(valuesNode, valuesStage);
+      root = valuesNode;
+    } else if (isByteStreamSplit(encoding)) {
+      auto values = makeNode(
+          ParquetEncoding::kByteStreamSplit,
+          dataType_,
+          valuesOffset,
+          numEntries);
+      values.bitWidth = static_cast<uint8_t>(width_ * 8);
+      values.extra = static_cast<int32_t>(pageEnd);
+      accessor = "NByteStreamSplit";
+      valuesNode = addNode(values, accessor);
+      root = valuesNode;
+    } else if (isRleBooleans(encoding)) {
+      // The runs are preceded by their length in bytes.
+      auto values = makeNode(
+          ParquetEncoding::kRleBp, DataType::Bool, valuesOffset, numEntries);
+      values.bitWidth = 1;
+      values.flags = RleBpFlags::kLengthPrefix;
+      values.extra = static_cast<int32_t>(pageEnd);
+      accessor = "NRleBp<uint32_t>";
+      valuesNode = addNode(values, accessor);
+      root = valuesNode;
+    } else {
+      accessor = valueAccessor_;
+      valuesNode =
+          addPlainValues(valuesOffset, pageEnd, numEntries, valuesStage);
+      root = valuesNode;
+    }
+    if (timestampUnitsPerSecond_ > 0) {
+      auto timestamps =
+          makeNode(ParquetEncoding::kTimestamp, dataType_, 0, numEntries);
+      timestamps.children[0] = root;
+      timestamps.value = timestampUnitsPerSecond_;
+      accessor = fmt::format("NTimestamp<{}>", accessor);
+      root = addNode(timestamps, accessor);
+    }
+    if (hasNulls || afterLevels) {
+      auto levels = makeNode(
+          ParquetEncoding::kRleBp, DataType::Uint8, levelsOffset, numEntries);
+      levels.bitWidth = levelBitWidth(maxDefine_);
+      levels.value = maxDefine_;
+      levels.extra = static_cast<int32_t>(levelsEnd);
+      if (isV1) {
+        levels.flags = RleBpFlags::kLengthPrefix;
+        levels.children[0] = valuesNode;
+      }
+      const auto levelsNode = addNode(levels, "NLevelBits");
+      stream_.pagePrepareNodes.emplace_back(levelsNode, 0);
+      auto nullable = makeNode(
+          static_cast<uint8_t>(EncodingType::Nullable),
+          dataType_,
+          0,
+          numEntries);
+      nullable.children[0] = root;
+      nullable.children[1] = levelsNode;
+      accessor = fmt::format("NNullable<{}>", accessor);
+      root = addNode(nullable, accessor);
+      stream_.pagePrepareNodes.emplace_back(root, 1);
+      stream_.hasNulls = true;
+    }
+    if (isDictionaryEncoding(encoding) || isRleBooleans(encoding)) {
+      stream_.pagePrepareNodes.emplace_back(valuesNode, valuesStage);
+    }
+    ChunkDesc chunk{};
+    chunk.firstRow = stream_.numRows;
+    chunk.root = root;
+    chunk.shape = shapeOf(accessor);
+    stream_.chunks.push_back(chunk);
+    stream_.numRows += numEntries;
+  }
+
+  // Returns the position of 'accessor' in the distinct accessors of the
+  // chunks, adding it if new.
+  int32_t shapeOf(const std::string& accessor) {
+    auto& accessors = stream_.accessors;
+    for (auto i = 0; i < accessors.size(); ++i) {
+      if (accessors[i] == accessor) {
+        return i;
+      }
+    }
+    accessors.push_back(accessor);
+    return static_cast<int32_t>(accessors.size() - 1);
+  }
+
+  const ParquetColumn& column_;
+  const std::string_view data_;
+  const int64_t numEntries_;
+  const common::CompressionKind codec_;
+  memory::MemoryPool& pool_;
+  const int32_t maxDefine_;
+  const int32_t width_;
+  const DataType dataType_;
+  const std::string valueAccessor_;
+  // Units per second of INT64 TIMESTAMP values, 0 for other columns.
+  const int64_t timestampUnitsPerSecond_;
+  // Node of the dictionary page, -1 if none so far.
+  int32_t alphabet_{-1};
+  // Entries of the data pages so far.
+  int64_t numPageEntries_{0};
+  NimbleStream stream_;
+  ParquetDeviceChunk result_;
+};
+
+} // namespace
+
+bool isDeviceLeaf(const ParquetSchema& schema, int32_t column) {
+  const auto& parquetColumn = schema.columns()[column];
+  if (!parquetColumn.isLeaf()) {
+    return false;
+  }
+  const auto& type = *parquetColumn.type;
+  return fixedWidth(type) > 0 || isString(type);
+}
+
+void ParquetDeviceChunk::copyTo(char* out) const {
+  memcpy(out, source.data(), source.size());
+  if (!appended.empty()) {
+    const auto offset = appendedOffset();
+    memset(out + source.size(), 0, offset - source.size());
+    memcpy(out + offset, appended.data(), appended.size());
+  }
+}
+
+ParquetDeviceChunk makeDeviceChunk(
+    const ParquetColumn& column,
+    std::string_view data,
+    int64_t numEntries,
+    common::CompressionKind codec,
+    memory::MemoryPool& pool) {
+  return DeviceChunkBuilder(column, data, numEntries, codec, pool).build();
+}
+
+} // namespace facebook::velox::wave
