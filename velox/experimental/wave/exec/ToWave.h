@@ -1617,7 +1617,9 @@ class CompileState {
       PipelineCandidate& candidate,
       JoinExpand& expand);
 
-  void tryFilterProject(
+  // Plans 'op'. Returns false and changes nothing if an expression of 'op'
+  // has no Wave implementation, see isWaveSupported().
+  bool tryFilterProject(
       exec::Operator* op,
       RowTypePtr& outputType,
       int32_t& nodeIndex);
@@ -1951,6 +1953,12 @@ class CompileState {
 };
 
 void registerWaveFunctions();
+
+/// True if Wave can compute 'expr': every call has a Wave registration, the
+/// special forms are conditionals, coalesce or TRY and the constants are of
+/// primitive types. A FilterProject with an unsupported expression ends the
+/// Wave part of a pipeline; Velox runs it and what follows on the host.
+bool isWaveSupported(const exec::Expr& expr);
 
 /// True if input 'inputIdx' of a call with the lambda arguments 'lambdas' is
 /// an argument that the function takes with its null flag, see

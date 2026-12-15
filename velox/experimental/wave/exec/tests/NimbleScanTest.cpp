@@ -2598,6 +2598,58 @@ TEST_F(NimbleScanTest, arrayElementsInExpressions) {
                4 * kVectorSize, [](auto row) { return row; })}));
 }
 
+// A filter after the scan selects the scanned arrays of the passing rows. The
+// scan refreshes the operands of arrays after decoding them, which must keep
+// the filter's wrap. A project of only renames has its own output type.
+TEST_F(NimbleScanTest, arraysAfterFilter) {
+  constexpr int32_t kVectorSize = 2'500;
+  for (auto i = 0; i < 4; ++i) {
+    const int64_t first = i * kVectorSize;
+    vectors_.push_back(makeRowVector(
+        {"a", "rn", "unused"},
+        {makeArrayVector<int64_t>(
+             kVectorSize,
+             [&](auto row) { return 1 + (first + row) % 5; },
+             [&](auto row, auto index) { return (first + row) * 10 + index; }),
+         makeFlatVector<int64_t>(
+             kVectorSize, [&](auto row) { return first + row; }),
+         makeFlatVector<int64_t>(kVectorSize, [](auto row) { return row; })}));
+  }
+  auto split = writeFile(
+      vectors_,
+      {openLayout(ARRAY(BIGINT())), openLayout(BIGINT()), openLayout(BIGINT())},
+      2);
+  std::vector<int64_t> rns;
+  std::vector<std::vector<int64_t>> arrays;
+  for (int64_t row = 0; row < 4 * kVectorSize; row += 3) {
+    rns.push_back(row);
+    auto& values = arrays.emplace_back();
+    for (auto index = 0; index < 1 + row % 5; ++index) {
+      values.push_back(row * 10 + index);
+    }
+  }
+  auto rnVector = makeFlatVector<int64_t>(rns);
+  auto arrayVector = makeArrayVector<int64_t>(arrays);
+  for (const auto& projections : std::vector<std::vector<std::string>>{
+           {"rn", "a AS b"}, {"rn", "a", "rn + 1 AS c"}}) {
+    SCOPED_TRACE(projections.back());
+    auto plan = PlanBuilder(pool_.get())
+                    .tableScan(asRowType(vectors_[0]->type()))
+                    .filter("rn % 3 = 0")
+                    .project(projections)
+                    .planNode();
+    std::vector<VectorPtr> expected = {rnVector, arrayVector};
+    if (projections.size() == 3) {
+      expected.push_back(makeFlatVector<int64_t>(rns.size(), [&](auto row) {
+        return rns[row] + 1;
+      }));
+    }
+    AssertQueryBuilder(plan)
+        .split(wave::test::copySplit(split))
+        .assertResults(makeRowVector(expected));
+  }
+}
+
 // Reads arrays with offsets (Nimble ArrayWithOffsets), which store a run of
 // equal arrays once: at the top level, in a nullable struct, as the values of
 // a map, and as the values of a flat map read as a struct.

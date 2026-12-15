@@ -828,6 +828,38 @@ void CompileState::planJoinFilter(const Expr& filter, JoinExpand& expand) {
   }
 }
 
+bool isWaveSupported(const Expr& expr) {
+  if (auto* field = dynamic_cast<const exec::FieldReference*>(&expr)) {
+    return field->inputs().empty() || isWaveSupported(*field->inputs()[0]);
+  }
+  if (auto* constant = dynamic_cast<const exec::ConstantExpr*>(&expr)) {
+    return constant->type()->isPrimitiveType();
+  }
+  if (auto* lambda = dynamic_cast<const exec::LambdaExpr*>(&expr)) {
+    return isWaveSupported(*lambda->body());
+  }
+  if (expr.isSpecialForm()) {
+    const bool supported = dynamic_cast<const exec::SwitchExpr*>(&expr) ||
+        expr.isAnd() || expr.isOr() ||
+        dynamic_cast<const exec::CoalesceExpr*>(&expr) ||
+        dynamic_cast<const exec::TryExpr*>(&expr);
+    if (!supported) {
+      return false;
+    }
+  } else if (
+      exprMetadata(expr) == nullptr &&
+      !(expr.name() == "element_at" && expr.inputs().size() == 2 &&
+        expr.inputs()[0]->type()->isMap())) {
+    return false;
+  }
+  for (const auto& input : expr.inputs()) {
+    if (!isWaveSupported(*input)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void CompileState::tryFilter(const Expr& expr, const RowTypePtr& outputType) {
   auto& last = addSegment(BoundaryType::kExpr, nullptr, nullptr);
   last.topLevelDefined.push_back(exprToOperand(expr, &topScope_));
@@ -876,15 +908,20 @@ std::unordered_map<std::string, std::string> makeRenames(
   return map;
 }
 
-void CompileState::tryFilterProject(
+bool CompileState::tryFilterProject(
     exec::Operator* op,
     RowTypePtr& outputType,
     int32_t& nodeIndex) {
   auto inputType = outputType;
   auto* filterProject = op->as<exec::FilterProject>();
   VELOX_CHECK_NOT_NULL(filterProject);
-  outputType = driverFactory_.planNodes[nodeIndex]->outputType();
   auto data = filterProject->exprsAndProjection();
+  for (const auto& expr : data.exprs->exprs()) {
+    if (!isWaveSupported(*expr)) {
+      return false;
+    }
+  }
+  outputType = driverFactory_.planNodes[nodeIndex]->outputType();
   auto& identityProjections = filterProject->identityProjections();
   int32_t firstProjection = 0;
   if (data.hasFilter) {
@@ -898,10 +935,12 @@ void CompileState::tryFilterProject(
     filterStep->indices->notNull = true;
 
     segments_.back().steps.push_back(filterStep);
-    // If no projections, filter only. Done. Else take the output type
-    // from the project node that follows and place the exprs.
-    if (data.resultProjections->empty()) {
-      return;
+    // If no project node, filter only. Done. Else take the output type
+    // from the project node that follows and place the exprs. A project of
+    // only renames and dropped columns has no exprs but its own output type.
+    // The operator has the id of the project if there is one.
+    if (op->planNodeId() == driverFactory_.planNodes[nodeIndex]->id()) {
+      return true;
     }
     firstProjection = 1;
     ++nodeIndex;
@@ -919,6 +958,7 @@ void CompileState::tryFilterProject(
       outputType);
   renames_.push_back(makeRenames(identityProjections, inputType, outputType));
   topScopes_.push_back(std::move(topScope_));
+  return true;
 }
 
 namespace {
@@ -964,7 +1004,9 @@ bool CompileState::tryPlanOperator(
       segments_.back().steps.push_back(step);
     }
   } else if (name == "FilterProject") {
-    tryFilterProject(op, outputType, nodeIndex);
+    if (!tryFilterProject(op, outputType, nodeIndex)) {
+      return false;
+    }
   } else if (name == "HashBuild") {
     auto* node = inputPlanNode<core::HashJoinNode>(nodeIndex);
     VELOX_CHECK_NOT_NULL(node);

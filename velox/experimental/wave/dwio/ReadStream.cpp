@@ -854,7 +854,10 @@ void ReadStream::refreshNestedOperands(Stream& stream) {
       continue;
     }
     auto& host = operands[firstOutputOperandIdx + i];
+    // The wrap of a later filter is the executable's, not the vector's.
+    auto* indices = host.indices;
     vector->toOperand(&host);
+    host.indices = indices;
     if (deviceOperands != operands) {
       stream.hostToDeviceAsync(
           &deviceOperands[firstOutputOperandIdx + i], &host, sizeof(Operand));
