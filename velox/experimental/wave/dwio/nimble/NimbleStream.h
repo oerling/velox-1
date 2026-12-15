@@ -45,6 +45,14 @@ struct NimbleStream {
       bool isNulls,
       NimbleStream& result);
 
+  /// Parses one stream of a Nimble serializer batch into 'result': a single
+  /// encoding with varint row counts in its prefixes and no chunk header. The
+  /// result has one chunk.
+  static void parseSerialized(
+      std::string_view data,
+      memory::MemoryPool* pool,
+      NimbleStream& result);
+
   /// Offset of 'decompressed' from the start of the stream on device. Node
   /// offsets into decompressed payloads include this.
   int64_t decompressedOffset() const {
