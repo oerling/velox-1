@@ -198,6 +198,9 @@ void NimbleFormatData::bind(
                     0,
                     withDecompressed_.size() - NimbleStripe::kStreamPadding)};
   }
+  if (stream_.topRows) {
+    setStripeLevels({});
+  }
   if (levels_.empty() && !isNested_) {
     // The rows of a column in a nullable struct are the non-null rows of the
     // struct. The rows of a column below an array or map are elements.
@@ -295,7 +298,7 @@ void NimbleFormatData::setDataPointer(
 
 int32_t NimbleFormatData::lengthsAuxBytes() const {
   const int32_t numRows = stream_.numRows;
-  if (arrayLengths_ != nullptr) {
+  if (hasEnds()) {
     return lengthsEndsOffset(numRows) +
         static_cast<int32_t>(numRows * sizeof(int32_t));
   }
@@ -311,6 +314,14 @@ int64_t NimbleFormatData::sumOfLengths(memory::MemoryPool& pool) const {
   }
   if (!data_) {
     return 0;
+  }
+  if (stream_.levelLengths) {
+    // The entries of the leaf bound the elements.
+    int64_t numEntries = 0;
+    for (const auto& chunk : stream_.chunks) {
+      numEntries += stream_.nodes[chunk.root].numRows;
+    }
+    return numEntries;
   }
   const std::string_view stream(data_->data.data(), stream_.streamSize);
   nimble::EncodingFactory factory;
@@ -550,6 +561,9 @@ void NimbleFormatData::addPrepareStep(
   nimble.column.accessorsId = accessorListId(stream_.prepareFunction(nodeIdx));
   nimble.node = nodeIdx;
   nimble.column.numLevels = 0;
+  if (nodeIdx == GpuDecode::Encoded::kStructNulls) {
+    nimble.column.streamRows = stream_.numRows;
+  }
   if (nodeIdx == GpuDecode::Encoded::kLengths ||
       nodeIdx == GpuDecode::Encoded::kArrayOffsets) {
     nimble.column.streamRows = stream_.numRows;
@@ -568,7 +582,7 @@ void NimbleFormatData::addPrepareStep(
 void NimbleFormatData::setNestedDecode(GpuDecode& step, SplitStaging& staging) {
   step.encoding = DecodeStep::kEncoded;
   auto& nimble = step.data.encoded;
-  nimble.column.hasEnds = arrayLengths_ != nullptr;
+  nimble.column.hasEnds = hasEnds();
   if (data_) {
     setPointers(
         nimble, 0, static_cast<int32_t>(stream_.chunks.size()), staging);
@@ -607,7 +621,7 @@ void NimbleFormatData::setDecode(
   step.encoding = DecodeStep::kEncoded;
   auto& nimble = step.data.encoded;
   nimble.column.accessorsId = accessorsId_;
-  nimble.column.hasEnds = arrayLengths_ != nullptr;
+  nimble.column.hasEnds = hasEnds();
   nimble.node = 0;
   setLevels(nimble.column);
   const auto [firstChunk, numChunks] =
@@ -629,6 +643,10 @@ nimble::DataType nimbleDataType(TypeKind kind) {
     case TypeKind::INTEGER:
       return DataType::Int32;
     case TypeKind::BIGINT:
+    // The values of a missing column are never read, so a 64-bit type
+    // stands for the HUGEINT and TIMESTAMP ones.
+    case TypeKind::HUGEINT:
+    case TypeKind::TIMESTAMP:
       return DataType::Int64;
     case TypeKind::REAL:
       return DataType::Float;

@@ -75,12 +75,14 @@ TEST(ParquetPageStreamTest, deltaBlockSizeMustDivideIntoMiniblocks) {
   column.type = &type;
   memory::MemoryManager manager;
   const auto pool = manager.addLeafPool();
+  constexpr bool kReadValues = true;
   const auto valid = makeSingleValueDeltaPage(128);
-  EXPECT_NO_THROW(
-      makeDeviceChunk(column, valid, 1, common::CompressionKind_NONE, *pool));
+  EXPECT_NO_THROW(makeDeviceChunk(
+      column, valid, 1, common::CompressionKind_NONE, kReadValues, *pool));
   const auto uneven = makeSingleValueDeltaPage(129);
   VELOX_ASSERT_THROW(
-      makeDeviceChunk(column, uneven, 1, common::CompressionKind_NONE, *pool),
+      makeDeviceChunk(
+          column, uneven, 1, common::CompressionKind_NONE, kReadValues, *pool),
       "Parquet delta block size must be divisible by its miniblock count");
 }
 } // namespace

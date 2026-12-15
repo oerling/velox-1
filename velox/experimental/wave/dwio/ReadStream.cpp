@@ -69,6 +69,11 @@ void collectReaders(
   for (auto* child : reader->children()) {
     all.push_back(child);
     if (child->isRepeated()) {
+      if (child->scanSpec().filter()) {
+        VELOX_NYI(
+            "Filters on arrays and maps are not supported in the Wave reader: {}",
+            child->scanSpec().fieldName());
+      }
       if (!isNested && child->hasOperand()) {
         leaves.push_back(child);
       }
