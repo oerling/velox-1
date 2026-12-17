@@ -27,6 +27,8 @@ namespace facebook::velox::wave {
 namespace {
 namespace thrift = parquet::thrift;
 
+constexpr bool kReadValues = true;
+
 std::string serializePage(
     const thrift::PageHeader& header,
     const std::string& body) {
@@ -54,7 +56,7 @@ std::string makeDataPage(
   return serializePage(header, body);
 }
 
-std::string makeDeltaPage(uint64_t blockSize, uint64_t numEncodedValues) {
+std::string makeDeltaValues(uint64_t blockSize, uint64_t numEncodedValues) {
   constexpr uint64_t kNumMiniblocks = 4;
   constexpr uint64_t kFirstValue = 0;
   std::string body;
@@ -68,7 +70,14 @@ std::string makeDeltaPage(uint64_t blockSize, uint64_t numEncodedValues) {
     // One block of zero-width deltas, with a minimum delta of zero.
     body.append(1 + kNumMiniblocks, '\0');
   }
-  return makeDataPage(thrift::Encoding::DELTA_BINARY_PACKED, 1, body);
+  return body;
+}
+
+std::string makeDeltaPage(uint64_t blockSize, uint64_t numEncodedValues) {
+  return makeDataPage(
+      thrift::Encoding::DELTA_BINARY_PACKED,
+      1,
+      makeDeltaValues(blockSize, numEncodedValues));
 }
 
 parquet::ParquetTypeWithId
@@ -96,11 +105,12 @@ TEST(ParquetPageStreamTest, deltaBlockSizeMustDivideIntoMiniblocks) {
   memory::MemoryManager manager;
   const auto pool = manager.addLeafPool();
   const auto valid = makeDeltaPage(128, 1);
-  EXPECT_NO_THROW(
-      makeDeviceChunk(column, valid, 1, common::CompressionKind_NONE, *pool));
+  EXPECT_NO_THROW(makeDeviceChunk(
+      column, valid, 1, common::CompressionKind_NONE, kReadValues, *pool));
   const auto uneven = makeDeltaPage(129, 1);
   VELOX_ASSERT_THROW(
-      makeDeviceChunk(column, uneven, 1, common::CompressionKind_NONE, *pool),
+      makeDeviceChunk(
+          column, uneven, 1, common::CompressionKind_NONE, kReadValues, *pool),
       "Parquet delta block size must be divisible by its miniblock count");
 }
 
@@ -112,7 +122,8 @@ TEST(ParquetPageStreamTest, deltaValueCount) {
   const auto pool = manager.addLeafPool();
   const auto page = makeDeltaPage(128, 2);
   VELOX_ASSERT_THROW(
-      makeDeviceChunk(column, page, 1, common::CompressionKind_NONE, *pool),
+      makeDeviceChunk(
+          column, page, 1, common::CompressionKind_NONE, kReadValues, *pool),
       "Parquet delta value count exceeds the page row count");
 }
 
@@ -124,11 +135,17 @@ TEST(ParquetPageStreamTest, plainStringPageBounds) {
   const auto pool = manager.addLeafPool();
   const std::string body{"\x01\0\0\0a", 5};
   const auto valid = makeDataPage(thrift::Encoding::PLAIN, 1, body);
-  EXPECT_NO_THROW(
-      makeDeviceChunk(column, valid, 1, common::CompressionKind_NONE, *pool));
+  EXPECT_NO_THROW(makeDeviceChunk(
+      column, valid, 1, common::CompressionKind_NONE, kReadValues, *pool));
   const auto trailing = makeDataPage(thrift::Encoding::PLAIN, 1, body + 'b');
   VELOX_ASSERT_THROW(
-      makeDeviceChunk(column, trailing, 1, common::CompressionKind_NONE, *pool),
+      makeDeviceChunk(
+          column,
+          trailing,
+          1,
+          common::CompressionKind_NONE,
+          kReadValues,
+          *pool),
       "Unexpected trailing bytes in Parquet PLAIN BYTE_ARRAY page");
 }
 
@@ -145,8 +162,8 @@ TEST(ParquetPageStreamTest, nullablePlainStrings) {
     const std::string levelSize{"\x02\0\0\0", 4};
     const auto page =
         makeDataPage(thrift::Encoding::PLAIN, 2, levelSize + levels + values);
-    EXPECT_NO_THROW(
-        makeDeviceChunk(column, page, 2, common::CompressionKind_NONE, *pool));
+    EXPECT_NO_THROW(makeDeviceChunk(
+        column, page, 2, common::CompressionKind_NONE, kReadValues, *pool));
   }
   {
     const auto body = levels + values;
@@ -163,9 +180,89 @@ TEST(ParquetPageStreamTest, nullablePlainStrings) {
     dataHeader.repetition_levels_byte_length() = 0;
     dataHeader.is_compressed() = false;
     const auto page = serializePage(header, body);
-    EXPECT_NO_THROW(
-        makeDeviceChunk(column, page, 2, common::CompressionKind_NONE, *pool));
+    EXPECT_NO_THROW(makeDeviceChunk(
+        column, page, 2, common::CompressionKind_NONE, kReadValues, *pool));
   }
+}
+
+// The elements of an array: one array of two elements.
+parquet::ParquetTypeWithId makeElementType(
+    TypePtr type,
+    thrift::Type physical) {
+  return parquet::ParquetTypeWithId(
+      std::move(type),
+      {},
+      0,
+      0,
+      0,
+      "element",
+      physical,
+      std::nullopt,
+      std::nullopt,
+      1,
+      1,
+      false,
+      false);
+}
+
+// A page v1 has the repetition levels, then the definition levels, then the
+// values. Each level run is one bit-packed group.
+std::string makeArrayPage(
+    thrift::Encoding encoding,
+    const std::string& values) {
+  const std::string levelSize{"\x02\0\0\0", 4};
+  const std::string repetitionLevels{"\x03\x02", 2};
+  const std::string definitionLevels{"\x03\x03", 2};
+  return makeDataPage(
+      encoding,
+      2,
+      levelSize + repetitionLevels + levelSize + definitionLevels + values);
+}
+
+TEST(ParquetPageStreamTest, repeatedPlainStrings) {
+  const auto type = makeElementType(VARCHAR(), thrift::Type::BYTE_ARRAY);
+  ParquetColumn column;
+  column.type = &type;
+  memory::MemoryManager manager;
+  const auto pool = manager.addLeafPool();
+  const auto page = makeArrayPage(
+      thrift::Encoding::PLAIN, std::string{"\x01\0\0\0a\x01\0\0\0b", 10});
+  EXPECT_NO_THROW(makeDeviceChunk(
+      column, page, 2, common::CompressionKind_NONE, kReadValues, *pool));
+}
+
+TEST(ParquetPageStreamTest, repeatedDeltaPage) {
+  const auto type = makeElementType(INTEGER(), thrift::Type::INT32);
+  ParquetColumn column;
+  column.type = &type;
+  memory::MemoryManager manager;
+  const auto pool = manager.addLeafPool();
+  const auto page = makeArrayPage(
+      thrift::Encoding::DELTA_BINARY_PACKED, makeDeltaValues(128, 2));
+  EXPECT_NO_THROW(makeDeviceChunk(
+      column, page, 2, common::CompressionKind_NONE, kReadValues, *pool));
+}
+
+TEST(ParquetPageStreamTest, truncatedLevels) {
+  const auto type = makeElementType(INTEGER(), thrift::Type::INT32);
+  ParquetColumn leaf;
+  leaf.type = &type;
+  ParquetColumn array;
+  array.elementDefine = 1;
+  array.elementRepeat = 1;
+  memory::MemoryManager manager;
+  const auto pool = manager.addLeafPool();
+  // The definition levels claim 3 bytes and the page has 2.
+  const std::string levelSize{"\x02\0\0\0", 4};
+  const std::string longLevelSize{"\x03\0\0\0", 4};
+  const auto page = makeDataPage(
+      thrift::Encoding::PLAIN,
+      2,
+      levelSize + "\x03\x02" + longLevelSize + "\x03\x03");
+  const auto chunk = makeDeviceChunk(
+      leaf, page, 2, common::CompressionKind_NONE, !kReadValues, *pool);
+  VELOX_ASSERT_USER_THROW(
+      makeDeviceLengths(array, leaf, chunk, 1), "Truncated Parquet levels");
 }
 } // namespace
 } // namespace facebook::velox::wave

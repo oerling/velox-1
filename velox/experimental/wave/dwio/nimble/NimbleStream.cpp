@@ -773,12 +773,20 @@ void NimbleStream::parse(
 // DecodeSignature::call().
 std::string NimbleStream::prepareFunction(int32_t nodeIdx) const {
   if (nodeIdx == GpuDecode::Encoded::kLengths) {
+    if (levelLengths) {
+      return "prepareLevelLengths";
+    }
     return fmt::format("prepareLengths, {}", accessorList());
   }
   if (nodeIdx == GpuDecode::Encoded::kArrayOffsets) {
     return fmt::format("prepareArrayOffsets, {}", accessorList());
   }
   if (nodeIdx == GpuDecode::Encoded::kStructNulls) {
+    if (!chunks.empty() &&
+        (nodes[chunks[0].root].encoding == ParquetEncoding::kRleBp ||
+         nodes[chunks[0].root].encoding == ParquetEncoding::kLevelLengths)) {
+      return "prepareLevelStructNulls";
+    }
     return "prepareStructNulls";
   }
   VELOX_CHECK_LT(nodeIdx, nodes.size());

@@ -184,6 +184,12 @@ class NimbleFormatData : public FormatData {
   // for an array with offsets, element ends of the rows of a lengths stream.
   int32_t lengthsAuxBytes() const;
 
+  // True if the lengths have the end of the elements of each row: for an
+  // array with offsets or the lengths of a Parquet array or map.
+  bool hasEnds() const {
+    return arrayLengths_ != nullptr || stream_.levelLengths;
+  }
+
   // Sets 'pointer' to the device address of the data of the stream.
   void setDataPointer(const char*& pointer, SplitStaging& staging) const;
 

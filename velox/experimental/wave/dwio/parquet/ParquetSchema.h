@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <folly/container/F14Map.h>
 #include <vector>
 
 #include "velox/dwio/common/TypeWithId.h"
@@ -24,13 +25,28 @@
 
 namespace facebook::velox::wave {
 
-/// A column of a Parquet file schema.
+/// A column of a Parquet file schema with the levels that place its rows in
+/// the entries of the column chunks of the leaves below it. A row of a column
+/// is an entry where the parent of the column has a non-null row, or for the
+/// elements of an array or map, where the array or map has an element.
 struct ParquetColumn {
   const parquet::ParquetTypeWithId* type{nullptr};
   /// Index of the parent in ParquetSchema::columns(), -1 for the root.
   int32_t parent{-1};
   /// Indices of the children in ParquetSchema::columns().
   std::vector<int32_t> children;
+  /// Smallest definition level of an entry where the column has a row.
+  int32_t rowDefine{0};
+  /// Smallest definition level of an entry where the row is not null.
+  int32_t nonNullDefine{0};
+  /// An entry where the column has a row starts a row if its repetition level
+  /// is at most this.
+  int32_t rowRepeat{0};
+  /// Arrays and maps: An entry is an element if its definition level is at
+  /// least 'elementDefine'. It starts an element if its repetition level is at
+  /// most 'elementRepeat'.
+  int32_t elementDefine{0};
+  int32_t elementRepeat{0};
 
   bool isLeaf() const {
     return children.empty();
@@ -44,12 +60,19 @@ struct ParquetStreamPlan {
   struct Leaf {
     /// Index of the leaf in ParquetSchema::columns().
     int32_t column;
+    /// True if the scan reads the values. Otherwise only the levels are read,
+    /// for the nulls of a struct or the lengths of an array or map above.
+    bool values;
   };
 
   std::vector<Leaf> leaves;
   /// The Nimble streams to make. The id of a stream is the index of its
   /// column in ParquetSchema::columns().
   std::vector<uint32_t> streamIds;
+  /// The leaf column whose levels make the stream of each struct, array or
+  /// map in 'streamIds': its nulls or lengths. See makeDeviceStructNulls() and
+  /// makeDeviceLengths().
+  folly::F14FastMap<uint32_t, int32_t> levelSources;
 };
 
 /// The Nimble form of the schema of a Parquet file. The columns of the
@@ -59,7 +82,9 @@ struct ParquetStreamPlan {
 /// these streams with the Nimble schema. See ParquetDeviceChunk.
 class ParquetSchema {
  public:
-  /// 'fileType' is the ParquetTypeWithId tree of the file.
+  /// 'fileType' is the ParquetTypeWithId tree of the file. Throws if the
+  /// levels of a column do not follow from those of its parent, e.g. for the
+  /// legacy list forms.
   explicit ParquetSchema(
       const std::shared_ptr<const dwio::common::TypeWithId>& fileType);
 
@@ -71,8 +96,9 @@ class ParquetSchema {
     return columns_;
   }
 
-  /// Returns the leaves that make the Nimble streams 'streamIds'. Throws if
-  /// one is a struct, array or map.
+  /// Returns the leaves and streams that make the Nimble streams 'streamIds'.
+  /// The levels of a struct, array or map come from the first leaf below it
+  /// that the scan reads, or from the first leaf if it reads none.
   ParquetStreamPlan plan(const std::vector<uint32_t>& streamIds) const;
 
  private:
@@ -82,6 +108,11 @@ class ParquetSchema {
       const parquet::ParquetTypeWithId& type,
       int32_t parent,
       std::shared_ptr<const nimble::Type>& nimbleType);
+
+  // Returns the first leaf below column 'column' that satisfies 'predicate',
+  // -1 if none.
+  template <typename Predicate>
+  int32_t firstLeaf(int32_t column, Predicate predicate) const;
 
   std::vector<ParquetColumn> columns_;
   std::shared_ptr<const nimble::Type> nimbleType_;

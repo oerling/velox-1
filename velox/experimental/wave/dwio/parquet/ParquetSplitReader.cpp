@@ -41,7 +41,7 @@ std::atomic<int64_t> numRowsSkipped{0};
 
 std::atomic<int64_t> numRowGroupsReadDirect{0};
 
-// A top level leaf with a filter.
+// A leaf with a filter, not below an array or map.
 struct LeafFilter {
   const common::Filter* filter;
   const parquet::ParquetTypeWithId* type;
@@ -60,8 +60,7 @@ bool passesUncountedNan(const common::Filter& filter, const Type& type) {
   return false;
 }
 
-// Adds the leaves of struct 'type' with filters of 'spec' to 'filters'. The
-// leaves below a struct, array or map are not added.
+// Adds the leaves of struct 'type' with filters of 'spec' to 'filters'.
 void addLeafFilters(
     const common::ScanSpec& spec,
     const parquet::ParquetTypeWithId& type,
@@ -77,7 +76,13 @@ void addLeafFilters(
     }
     const auto& childType =
         static_cast<const parquet::ParquetTypeWithId&>(*type.childAt(*index));
-    if (child->filter() != nullptr && childType.size() == 0 &&
+    if (childType.maxRepeat_ > 0) {
+      continue;
+    }
+    if (childType.type()->isRow()) {
+      addLeafFilters(*child, childType, filters);
+    } else if (
+        child->filter() != nullptr && childType.size() == 0 &&
         !passesUncountedNan(*child->filter(), *childType.type())) {
       filters.push_back({child->filter(), &childType});
     }
@@ -339,7 +344,7 @@ const ParquetStreamPlan& ParquetSplitReader::plan() {
     plan_ = schema_->plan(streamIds());
     for (const auto& leaf : plan_->leaves) {
       const auto& type = *schema_->columns()[leaf.column].type;
-      if (!isDeviceLeaf(*schema_, leaf.column)) {
+      if (leaf.values && !isDeviceLeaf(*schema_, leaf.column)) {
         VELOX_NYI(
             "Parquet column not supported in the Wave Parquet reader: {} {}",
             type.name_,
@@ -390,9 +395,10 @@ int64_t slotSize(int64_t size) {
 // Lays out 'reads' as the streams of 'plan' and returns them in a
 // NimbleStripe, in one pinned buffer that goes to the device in one transfer.
 // If 'file' is set, the column chunks, which are not compressed, are read from
-// it to the pinned buffer and are the streams of the leaves. Otherwise the
-// column chunks are read through their input streams and the streams are
-// copied to the pinned buffer after they are made.
+// it to the start of the pinned buffer and are the streams of the leaves. The
+// streams made from their levels follow, each in at most the size of its level
+// source. Otherwise the column chunks are read through their input streams
+// and all streams are copied to the pinned buffer after they are made.
 std::unique_ptr<NimbleStripe> makeRowGroupStripe(
     const ParquetSchema& schema,
     const ParquetStreamPlan& plan,
@@ -408,11 +414,17 @@ std::unique_ptr<NimbleStripe> makeRowGroupStripe(
   int64_t capacity = 0;
   char* data = nullptr;
   if (file != nullptr && !reads.empty()) {
+    folly::F14FastMap<int32_t, int64_t> chunkSizes;
     for (const auto& read : reads) {
       leafOffsets[read.leaf.column] = leafBytes;
+      chunkSizes[read.leaf.column] = read.size;
       leafBytes += slotSize(read.size);
     }
     capacity = leafBytes;
+    for (const auto& [id, source] : plan.levelSources) {
+      // The levels and 8 bytes of padding.
+      capacity += slotSize(chunkSizes.at(source) + 8);
+    }
     stripe->pinned = getTransferArena().allocate<char>(capacity);
     data = stripe->pinned->as<char>();
     std::vector<DirectRead> directReads;
@@ -447,8 +459,27 @@ std::unique_ptr<NimbleStripe> makeRowGroupStripe(
         chunkBytes,
         read.numEntries,
         read.codec,
+        read.leaf.values,
         pool);
-    ++numDeviceChunksRead;
+    if (read.leaf.values) {
+      ++numDeviceChunksRead;
+    }
+  }
+  for (const auto& [id, source] : plan.levelSources) {
+    const auto& column = schema.columns()[id];
+    const auto kind = column.type->type()->kind();
+    deviceChunks[static_cast<int32_t>(id)] =
+        kind == TypeKind::ARRAY || kind == TypeKind::MAP
+        ? makeDeviceLengths(
+              column,
+              schema.columns()[source],
+              deviceChunks.at(source),
+              numRows)
+        : makeDeviceStructNulls(
+              column,
+              schema.columns()[source],
+              deviceChunks.at(source),
+              numRows);
   }
   if (file == nullptr) {
     for (const auto id : plan.streamIds) {
